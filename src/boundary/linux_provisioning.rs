@@ -1,5 +1,5 @@
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 #[cfg(feature = "peios-boundary")]
@@ -17,10 +17,9 @@ const DEFAULT_PROVISIONED_PATH_SDDL: &str = "O:SYG:SYD:(A;;GA;;;SY)(A;;GA;;;BA)(
 
 /// Provisioning never reads or writes what it creates, so it asks for no data
 /// right: the handle is a KACS control handle, with no file mode, carrying
-/// only what it needs to `fstat` the result and, on the reopen, to stamp a
-/// descriptor. A data right would buy nothing and cost something -- a write
-/// mode takes write access, which fails with `ETXTBSY` on a running binary and
-/// breaks other holders' read leases.
+/// only what it needs to `fstat` the result. A data right would buy nothing
+/// and cost something -- a write mode takes write access, which fails with
+/// `ETXTBSY` on a running binary and breaks other holders' read leases.
 ///
 /// Directories and files take the same mask. A directory's write aliases
 /// `ADD_FILE` and `ADD_SUBDIRECTORY` would be refused with `EOPNOTSUPP`
@@ -28,12 +27,6 @@ const DEFAULT_PROVISIONED_PATH_SDDL: &str = "O:SYG:SYD:(A;;GA;;;SY)(A;;GA;;;BA)(
 /// live, rather than being carried by a handle.
 #[cfg(feature = "peios-boundary")]
 const PROVISION_ACCESS: FileAccess = FileAccess::READ_ATTRIBUTES.union(FileAccess::SYNCHRONIZE);
-
-/// The reopen of something already there, to stamp its descriptor.
-#[cfg(feature = "peios-boundary")]
-const RESTAMP_ACCESS: FileAccess = PROVISION_ACCESS
-    .union(FileAccess::WRITE_DAC)
-    .union(FileAccess::WRITE_OWNER);
 
 pub fn provision_linux_boot_paths(paths: &[ProvisionedPath]) -> ProvisionedPathApplyReport {
     let mut report = ProvisionedPathApplyReport::default();
@@ -253,7 +246,7 @@ fn ensure_parent_exists(path: &Path) -> io::Result<()> {
 
 /// Create `path` carrying `sd`, or open it if something is already there.
 ///
-/// Returns the handle and whether this call created it.
+/// Returns the descriptor and whether this call created it.
 ///
 /// **Two dispositions, not one `FILE_OPEN_IF`.** A creator descriptor is only
 /// meaningful on a branch that creates: KACS rejects `FILE_OPEN_IF` carrying
@@ -262,10 +255,7 @@ fn ensure_parent_exists(path: &Path) -> io::Result<()> {
 /// would be worse. So creation and the already-there case are separate opens,
 /// and the second applies the descriptor afterwards.
 #[cfg(feature = "peios-boundary")]
-fn create_or_open_directory(
-    path: &Path,
-    sd: &ResolvedSecurity,
-) -> io::Result<(peios::file::File, bool)> {
+fn create_or_open_directory(path: &Path, sd: &ResolvedSecurity) -> io::Result<(OwnedFd, bool)> {
     let ResolvedSecurity::Descriptor(sd) = sd;
     match OpenOptions::new()
         .desired_access(PROVISION_ACCESS)
@@ -275,25 +265,60 @@ fn create_or_open_directory(
         .creator_sd(sd)
         .create(None, path)
     {
-        Ok((file, _)) => return Ok((file, true)),
+        Ok((file, _)) => return Ok((owned_fd(file), true)),
         Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {}
         Err(error) => return Err(io::Error::from(error)),
     }
-    let (file, _) = OpenOptions::new()
-        .desired_access(RESTAMP_ACCESS)
-        .disposition(Disposition::Open)
-        .options(CreateOptions::DIRECTORY)
-        .flags(OpenFlags::SYMLINK_NOFOLLOW)
-        .create(None, path)
-        .map_err(io::Error::from)?;
-    Ok((file, false))
+    open_existing_for_restamp(path, libc::O_DIRECTORY).map(|fd| (fd, false))
+}
+
+/// Open what is already at `path`, to stamp its descriptor, as an `O_PATH`
+/// descriptor rather than a KACS handle.
+///
+/// **A stamp through a handle can't restore an owner.** KACS checks every
+/// owner it is given, even an unchanged one: the caller's own SID, a group it
+/// holds as owner, or anything at all with `SeRestorePrivilege`. Only a live
+/// set honours the privilege, and a set is live only on an `O_PATH`
+/// descriptor or a path; through any other descriptor the handle's cached
+/// rights decide, and the privilege has no effect. So a provisioned owner
+/// other than SYSTEM, such as a service's own SID, could be given at creation
+/// but never stamped again, and the next boot went into recovery (PEI-1814).
+///
+/// `O_PATH` keeps what [`PROVISION_ACCESS`] is for: it carries no file mode,
+/// so a running binary doesn't refuse it and nobody's lease is broken.
+/// `O_NOFOLLOW` keeps a symlink from redirecting the stamp: it opens the link
+/// itself, which the caller's type check then refuses.
+#[cfg(feature = "peios-boundary")]
+fn open_existing_for_restamp(path: &Path, flags: i32) -> io::Result<OwnedFd> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let cpath = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    // SAFETY: a NUL-terminated path; the result is checked before use.
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC | flags,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just opened and is owned by nothing else.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(feature = "peios-boundary")]
+fn owned_fd(file: peios::file::File) -> OwnedFd {
+    use std::os::fd::{FromRawFd, IntoRawFd};
+
+    // SAFETY: `into_raw_fd` gives up the descriptor, so it has one owner.
+    unsafe { OwnedFd::from_raw_fd(file.into_raw_fd()) }
 }
 
 #[cfg(not(feature = "peios-boundary"))]
-fn create_or_open_directory(
-    path: &Path,
-    _sd: &ResolvedSecurity,
-) -> io::Result<(std::fs::File, bool)> {
+fn create_or_open_directory(path: &Path, _sd: &ResolvedSecurity) -> io::Result<(OwnedFd, bool)> {
     let created = match std::fs::create_dir(path) {
         Ok(()) => true,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
@@ -305,16 +330,13 @@ fn create_or_open_directory(
             format!("{} exists but is not a directory", path.display()),
         ));
     }
-    std::fs::File::open(path).map(|file| (file, created))
+    std::fs::File::open(path).map(|file| (OwnedFd::from(file), created))
 }
 
 /// The file counterpart of [`create_or_open_directory`], split for the same
 /// reason.
 #[cfg(feature = "peios-boundary")]
-fn create_or_open_file(
-    path: &Path,
-    sd: &ResolvedSecurity,
-) -> io::Result<(peios::file::File, bool)> {
+fn create_or_open_file(path: &Path, sd: &ResolvedSecurity) -> io::Result<(OwnedFd, bool)> {
     let ResolvedSecurity::Descriptor(sd) = sd;
     match OpenOptions::new()
         .desired_access(PROVISION_ACCESS)
@@ -323,22 +345,13 @@ fn create_or_open_file(
         .creator_sd(sd)
         .create(None, path)
     {
-        Ok((file, _)) => return Ok((file, true)),
+        Ok((file, _)) => return Ok((owned_fd(file), true)),
         Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {}
         Err(error) => return Err(io::Error::from(error)),
     }
-    // A FIFO, socket or device node refuses a handle with no data right, with
-    // `EINVAL`. Say what is actually wrong rather than passing that on.
-    let (file, _) = OpenOptions::new()
-        .desired_access(RESTAMP_ACCESS)
-        .disposition(Disposition::Open)
-        .flags(OpenFlags::SYMLINK_NOFOLLOW)
-        .create(None, path)
-        .map_err(|error| match path.symlink_metadata() {
-            Ok(metadata) if !metadata.is_file() => not_a_regular_file(path),
-            _ => io::Error::from(error),
-        })?;
-    Ok((file, false))
+    // An `O_PATH` open takes a FIFO, socket, device node or symlink as readily
+    // as a file; the caller's type check is what refuses them.
+    open_existing_for_restamp(path, 0).map(|fd| (fd, false))
 }
 
 fn not_a_regular_file(path: &Path) -> io::Error {
@@ -349,14 +362,14 @@ fn not_a_regular_file(path: &Path) -> io::Error {
 }
 
 #[cfg(not(feature = "peios-boundary"))]
-fn create_or_open_file(path: &Path, _sd: &ResolvedSecurity) -> io::Result<(std::fs::File, bool)> {
+fn create_or_open_file(path: &Path, _sd: &ResolvedSecurity) -> io::Result<(OwnedFd, bool)> {
     match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
         .open(path)
     {
-        Ok(file) => return Ok((file, true)),
+        Ok(file) => return Ok((OwnedFd::from(file), true)),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
@@ -364,7 +377,7 @@ fn create_or_open_file(path: &Path, _sd: &ResolvedSecurity) -> io::Result<(std::
         .read(true)
         .write(true)
         .open(path)
-        .map(|file| (file, false))
+        .map(|file| (OwnedFd::from(file), false))
 }
 
 fn fd_is_regular_file(fd: i32) -> io::Result<bool> {
@@ -376,15 +389,23 @@ fn fd_is_regular_file(fd: i32) -> io::Result<bool> {
     Ok((stat.st_mode & libc::S_IFMT) == libc::S_IFREG)
 }
 
+/// Stamp `sd` onto the `O_PATH` descriptor [`open_existing_for_restamp`]
+/// gave, which makes the set live; see there for why that matters.
 #[cfg(feature = "peios-boundary")]
-fn apply_fd_security(file: &peios::file::File, sd: &ResolvedSecurity) -> io::Result<()> {
+fn apply_fd_security(fd: &OwnedFd, sd: &ResolvedSecurity) -> io::Result<()> {
+    use std::os::fd::AsFd;
+
     let ResolvedSecurity::Descriptor(sd) = sd;
-    file.fd_set_sd(SecInfo::OWNER | SecInfo::GROUP | SecInfo::DACL, sd)
-        .map_err(io::Error::from)
+    peios::file::fd_set_sd(
+        fd.as_fd(),
+        SecInfo::OWNER | SecInfo::GROUP | SecInfo::DACL,
+        sd,
+    )
+    .map_err(io::Error::from)
 }
 
 #[cfg(not(feature = "peios-boundary"))]
-fn apply_fd_security(_file: &std::fs::File, _sd: &ResolvedSecurity) -> io::Result<()> {
+fn apply_fd_security(_fd: &OwnedFd, _sd: &ResolvedSecurity) -> io::Result<()> {
     Ok(())
 }
 
